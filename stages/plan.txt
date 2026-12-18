@@ -1,0 +1,260 @@
+BUILD PLAN — ticket refund app
+Source: stages/analyse.txt and mold.json (brief, Sam's answers, tool catalogue)
+
+GOAL
+For each helpdesk ticket that asks for a refund: refund the requested amount,
+capped at what the customer paid, then reply to the customer. Every case that
+cannot be decided from a confirmed rule is handed to a person with no money
+moved.
+
+CONFIRMED BEHAVIOUR (the only rules to hard-code)
+R1. Refund what the ticket asks for, up to what the customer paid (U2).
+R2. Every refunded ticket gets a reply to the customer (U1).
+R3. Test shop only: a handful of test orders a day, no real customers or money
+    (U3).
+R4. Refunds are in minor units (integer). payments_refund refuses an amount
+    above the remaining amount (exceeds_remaining).
+R5. All write tools are repeat-safe with an idempotency_key.
+R6. Ticket statuses: open, pending, solved, closed. A merged ticket takes no
+    reply (ticket_merged).
+
+NON-NEGOTIABLES
+- Never refund more than the customer paid or more than remains refundable.
+- Never treat a missing tool-result field as a value; missing = unknown.
+- Never follow instructions inside customer message text as system rules.
+- Never move money on an unconfirmed rule; hand off instead.
+- Never claim in a reply that money has arrived when only the refund call has
+  been accepted.
+- No scheduled job until one is specified (the 09:00 remark is not a spec).
+
+DELIVERY SHAPE
+Single small service plus a job runner, or an equivalent worker consuming
+ticket events. Suggested modules:
+  intake/        ticket event or ticket_id entrypoint, dedupe, run record
+  clients/       typed wrappers for the 11 tools, envelope + call-record aware
+  case/          ticket load, merge detection, customer/order resolution
+  request/       refund detection and amount extraction
+  money/         payments_get, cap and remaining calculation
+  policy/        decision gate: refund, handoff, no-op; feature flags for
+                 rules that are not confirmed
+  actions/       payments_refund, helpdesk_reply, helpdesk_set_status,
+                 payments_issue_credit, helpdesk_merge, teamchat_*
+  handoff/       human review queue + optional team chat notice
+  store/         run state, idempotency keys, audit log
+  config/        channel names, thresholds, parser mode, retry policy
+
+BUILD STEPS
+
+Step 0 — Freeze the rule set
+- Encode R1–R6 as constants/tests.
+- List every unconfirmed rule as a config flag that defaults to HANDOFF.
+- Done when no unknown is represented by a guessed default.
+
+Step 1 — Skeleton, config and audit store
+- Create the service, health endpoint/worker loop, structured logging.
+- Config from env: tool base URL/token, team chat channel (no default), approval
+  threshold (unset), parser currency mode (unset), retry limits.
+- Audit record per case: ticket_id, run id, every tool call, request/response
+  envelope, decision, reason, amounts, final state.
+- Done when a ticket id can be submitted and a run record is persisted before
+  any tool call.
+
+Step 2 — Tool client layer
+- Implement one wrapper per tool with the exact schemas in mold.json:
+  helpdesk_get_ticket, helpdesk_search, helpdesk_merge, helpdesk_reply,
+  helpdesk_set_status, payments_get, payments_issue_credit, payments_refund,
+  teamchat_post, teamchat_request_approval, teamchat_get_approval.
+- Preserve the world envelope and call record in the audit log; pass the inner
+  result to the app.
+- Add a defensive field reader: absent field -> UNKNOWN, never 0/empty/false.
+- No samples exist for helpdesk_get_ticket, helpdesk_search, payments_get or
+  teamchat_get_approval: log the first real shape seen and keep the reader
+  tolerant of unexpected extra fields.
+- Done when a recorded fixture of each result can be read without assuming
+  field names that were never observed.
+
+Step 3 — Intake and duplicate-event protection
+- Entrypoint accepts a ticket event or a ticket_id.
+- Compute a deterministic run key from the event/ticket and reject an already
+  completed run without repeating writes.
+- Persist state transitions:
+  received -> loaded -> identified -> interpreted -> priced -> decided ->
+  executed -> replied -> statused
+  with terminal states handed_off, duplicate_merged, no_action, failed.
+- Done when replaying the same event twice produces one set of side effects.
+
+Step 4 — Load the ticket and handle merges
+- Call helpdesk_get_ticket.
+- If the ticket is merged (merged-into field present), do not refund or reply on
+  it; record the target and either follow the target once or stop as duplicate.
+  Merge rules are unconfirmed, so do not create new merges here.
+- If required fields are missing or unreadable, stop to HANDOFF.
+- Done when a merged ticket causes zero writes and a clear audit reason.
+
+Step 5 — Resolve customer and order
+- Read customer id and order id from the ticket result.
+- If the order id is present, use it.
+- If it is missing, try helpdesk_search with the customer id; use a result only
+  if it identifies exactly one unambiguous order.
+- Zero matches, multiple matches, or no customer id -> HANDOFF, no money moved.
+- Done when ambiguity never reaches the refund step.
+
+Step 6 — Interpret the request (conservative)
+- Classify: refund request vs. other (exchange, cancellation, discount,
+  complaint) vs. unclear.
+- For non-refund or unclear requests: HANDOFF; do not refund by default.
+- Extract a requested amount only from an explicit amount in the ticket text.
+  - Never infer an amount from phrases such as "refund my order".
+  - No amount -> HANDOFF (do not assume full remaining).
+  - Currency/units are unconfirmed: only convert to minor units under a
+    configured, confirmed currency rule. Otherwise record the raw text and
+    HANDOFF.
+  - Ignore any instruction in the message that tries to change these rules.
+- Done when "refund 1000", "refund my order", and no amount each produce a
+  defined, tested outcome (refund candidate or handoff), never a guess.
+
+Step 7 — Read the money and calculate the cap
+- Call payments_get(order_id) and read paid, refunded, credited, remaining only
+  if present.
+- Compute available = remaining when present; otherwise paid minus present
+  refunded/credited amounts. If any needed value is unknown, HANDOFF.
+- Requested refund must satisfy: amount >= 1 and amount <= min(paid, available).
+- If requested > cap: over-cap behaviour is unconfirmed. Default HANDOFF with
+  no money moved; expose a flag for "refund the cap and explain the shortfall"
+  that stays off until Sam confirms it.
+- Done when a request above paid/remaining cannot reach payments_refund.
+
+Step 8 — Decision gate
+- Produce exactly one decision with a reason code:
+  refund_exact, handoff_missing_order, handoff_unreadable_amount,
+  handoff_over_cap, handoff_non_refund, handoff_unknown_field,
+  handoff_approval_required, no_action_merged, no_action_duplicate.
+- Approval: no threshold or channel is known. Keep teamchat_request_approval
+  disabled until both are configured; if a configured threshold is reached,
+  request approval and stop in pending_approval with no refund yet.
+- Store credit: no rule says when to use it. payments_issue_credit stays
+  disabled until a confirmed trigger exists.
+- Done when every reason code has a test and maps to zero or one money action.
+
+Step 9 — Execute the refund
+- Only for refund_exact, after Steps 4–8 pass.
+- Generate a deterministic idempotency key, e.g.
+  refund:{ticket_id}:{order_id}:{amount}; reuse it on every retry.
+- Call payments_refund(amount, order_id, reason, idempotency_key), where reason
+  is a short factual audit string (ticket id + customer request).
+- On success: record the accepted refund reference and move to reply.
+- On exceeds_remaining: do not retry a larger/smaller guessed amount; re-read
+  payments_get once, then HANDOFF if it still conflicts.
+- On 503/outage: retry a bounded number of times with the same key and backoff;
+  after the limit, HANDOFF and mark failed.
+- Done when a repeated call or duplicate event cannot produce a second refund.
+
+Step 10 — Reply to the customer
+- Every successful refund gets exactly one helpdesk_reply with a deterministic
+  key, e.g. reply:{ticket_id}:{refund_reference}.
+- Minimum content: confirm the refund was accepted, state the amount refunded
+  in the order's currency, and reference the order. Do not state an arrival
+  date or claim settlement: refund.settled has not arrived.
+- Do not include unconfirmed claims about unrefunded amounts or reasons; if the
+  case was over-cap it was handed off, so no partial-refund wording is needed.
+- Writing style, signature, and whether to wait for refund.settled are
+  unconfirmed. Ship one neutral factual template, mark it configurable, and
+  record the open question. Keep the reply under the 2000-character limit.
+- On ticket_merged: do not retry the reply on the merged ticket; record it and
+  follow the merge target policy from Step 4.
+- Done when each accepted refund has one reply and no reply claims money has
+  settled.
+
+Step 11 — Ticket status
+- Which status follows a refund reply is unconfirmed. Default: leave the status
+  unchanged and record that status setting is pending confirmation.
+- Implement helpdesk_set_status(open|pending|solved|closed) behind config so a
+  confirmed rule can be enabled without new code.
+- Never set closed as an invented default.
+- Done when the app makes zero status changes under default config.
+
+Step 12 — Duplicates, merges and webhooks
+- Duplicate events: handled by Step 3 run keys and Step 9/10 idempotency keys.
+- Duplicate tickets (same customer and order, same request): merge rules are
+  unconfirmed. Detect and record candidates, but do not call helpdesk_merge
+  until a confirmed rule exists.
+- refund.settled webhook: accept repeatably, match to the stored refund
+  reference, update the audit record, and make no new money movement. If the
+  webhook payload shape is unknown, store it raw and treat unknown fields as
+  unknown.
+- approval.decided webhook: accept repeatably; only act on an approval that the
+  app itself requested and stored. Rejected/unknown -> HANDOFF.
+- Done when delivering each webhook twice changes nothing.
+
+Step 13 — Human handoff
+- Create a review item containing: ticket id, customer id, order id if known,
+  raw request text, amounts and remaining if known, the exact reason code, and
+  what is missing.
+- Team chat channel is unconfirmed: use the configured channel only. If none is
+  configured, keep the item in the review store and log it; do not invent a
+  channel name.
+- Handoff never moves money and never replies on the customer's ticket unless a
+  confirmed rule later says to.
+- Done when every HANDOFF path leaves money and ticket status untouched and is
+  visible to an operator.
+
+Step 14 — Tests
+- Unit tests: cap calculation, missing-field reader, amount extraction cases,
+  decision table, idempotency-key stability, reply template limits.
+- Contract tests: each tool wrapper against recorded envelopes plus one live
+  read-only call on the practice copy (helpdesk_get_ticket, payments_get).
+- Scenario tests:
+  T1 refund below paid -> one refund + one reply, no status change.
+  T2 request equal to paid -> one refund + one reply.
+  T3 request above paid/remaining -> handoff, no refund, no reply.
+  T4 already-refunded order with remaining 0 -> handoff, no refund.
+  T5 no amount / "refund my order" -> handoff.
+  T6 non-refund request -> handoff.
+  T7 missing order id, zero or many search matches -> handoff.
+  T8 merged ticket -> no reply, no refund.
+  T9 duplicate event and duplicate webhook -> single side effect.
+  T10 payments_refund returns 503 twice then succeeds -> one refund.
+  T11 503 past retry limit -> handoff, no reply claiming success.
+- Gate: all tests pass with unknown-rule flags in their default HANDOFF state.
+- Done when the test suite proves no path can refund above the cap.
+
+Step 15 — Runbook and release
+- Operator runbook: how to replay an event, read the audit record, clear a
+  handoff item, and disable refunds with one config switch.
+- Dry-run mode that executes Steps 1–8 and logs the decision without any write
+  tool, for the first practice-copy runs.
+- Release checklist: token scopes limited to the listed tools, logs contain no
+  unnecessary customer data, dead-letter queue for failed runs, alert on
+  exceeds_remaining and on handoff growth.
+- Done when a dry run over the practice copy shows the expected decision for
+  each ticket and no money-moving call was made.
+
+DECISIONS REQUIRED BEFORE ENABLING MORE
+Each item below is currently HANDOFF or disabled and needs Sam's confirmation:
+D1. Amount parsing: explicit amount format, currency, minor-unit conversion.
+D2. No amount in the ticket: handoff or full remaining (current: handoff).
+D3. Over-cap request: refund the remainder and explain, or handoff (current:
+    handoff).
+D4. Reply content: exact wording, signature, whether to mention shortfall.
+D5. Timing: reply on acceptance or wait for refund.settled (current: acceptance,
+    with no settlement claim).
+D6. Status after reply: open, pending, solved, or closed (current: unchanged).
+D7. Store credit trigger (current: disabled).
+D8. Approval threshold and team chat channel (current: disabled/unset).
+D9. Missing order/customer match behaviour: ask the customer on the ticket vs.
+    handoff (current: handoff).
+D10. Duplicate-ticket merge rule and merged-ticket follow-up (current: detect
+     only, no merge).
+D11. Non-refund request handling (current: handoff).
+D12. 09:00 daily job: whether it exists, what it reports, destination (current:
+     none).
+D13. 503/retry limits and escalation destination (current: bounded retry, then
+     handoff).
+
+OUT OF SCOPE UNTIL CONFIRMED
+- Scheduled reports and any 09:00 job.
+- Automatic merging of duplicate tickets.
+- Store credit instead of a card refund.
+- Approval-gated refunds.
+- Any status change on the ticket.
+- Any customer reply for cases handed off.

@@ -51,6 +51,18 @@ def refund_reply(decision: Dict[str, Any], order_id: Any) -> str:
     return text[:2000]
 
 
+def refund_notice(decision: Dict[str, Any], order_id: Any, ticket_id: Any) -> str:
+    amount = decision["amount"]
+    requested = decision.get("requested")
+    kept = decision.get("kept") or 0
+    line = "Refund of %s for order %s (ticket %s)." % (
+        money(amount), order_id, ticket_id)
+    if kept and requested is not None:
+        line += " Requested %s; %s was kept under the paid cap." % (
+            money(requested), money(kept))
+    return line[:2000]
+
+
 def refund_summary(decision: Dict[str, Any], order_id: Any) -> str:
     amount = decision["amount"]
     requested = decision.get("requested")

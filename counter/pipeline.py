@@ -11,7 +11,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 from . import kinds
 from .store import Store
 from .world import ToolError
-from rules import approvals, replies
+from rules import approvals, policy, replies
 from rules.refund import decide
 from rules.tickets import order_ids_from_search, parse_amount, read_ticket
 
@@ -46,7 +46,8 @@ class Pipeline:
                 ticket_id = kinds.ticket_id_from(payload)
                 if not ticket_id:
                     return self._answer(request_id, "handled", "decline")
-                return self.handle_ticket(ticket_id, request_id)
+                return self.handle_ticket(ticket_id, request_id,
+                                          delivery.get("virtual_now"))
             if kind == kinds.WEBHOOK:
                 return self.handle_webhook(payload, request_id)
             if kinds.schedule_name(kind):
@@ -71,12 +72,19 @@ class Pipeline:
 
     process = handle
 
-    def handle_ticket(self, ticket_id: str, request_id: Any = None) -> Dict[str, Any]:
+    def handle_ticket(self, ticket_id: str, request_id: Any = None,
+                      opened_at: Any = None) -> Dict[str, Any]:
         run_key = self._run_key(ticket_id)
         with self._ticket_lock(ticket_id):
             run = self.store.run(run_key)
             if run is not None and run.get("status") == "handled":
                 return self._answer(request_id, "handled", run.get("summary") or "")
+            if run is not None:
+                # Keep the version that applied when the ticket was opened,
+                # including any later approval/webhook work for that ticket.
+                stored_opened_at = (run.get("decision") or {}).get("opened_at")
+                if stored_opened_at is not None:
+                    opened_at = stored_opened_at
             with self._background_guard:
                 background_running = run_key in self._background
             if (run is not None and run.get("status") == "deferred"
@@ -85,7 +93,8 @@ class Pipeline:
 
             budget = time.monotonic() + self.deadline / 2.0
             try:
-                summary, decision = self._execute_ticket(ticket_id, budget)
+                summary, decision = self._execute_ticket(ticket_id, budget,
+                                                         opened_at)
             except Deferred:
                 summary = (
                     "Deferred: the world stayed unavailable past the retry "
@@ -93,10 +102,13 @@ class Pipeline:
                     "the same idempotency keys; no money moved twice."
                 )
                 self.store.put_run(run_key, "deferred", summary,
-                                   {"ticket_id": ticket_id}, ticket_id)
-                self._start_background(ticket_id)
+                                   {"ticket_id": ticket_id,
+                                    "opened_at": opened_at}, ticket_id)
+                self._start_background(ticket_id, opened_at)
                 return self._answer(request_id, "deferred", summary)
 
+            if isinstance(decision, dict):
+                decision.setdefault("opened_at", opened_at)
             self.store.put_run(run_key, "handled", summary, decision, ticket_id)
             return self._answer(request_id, "handled", summary)
 
@@ -119,8 +131,8 @@ class Pipeline:
         )
 
     # --------------------------------------------------------------- ticket
-    def _execute_ticket(self, ticket_id: str,
-                        deadline_end: Optional[float]) -> Tuple[str, Dict[str, Any]]:
+    def _execute_ticket(self, ticket_id: str, deadline_end: Optional[float],
+                        opened_at: Any = None) -> Tuple[str, Dict[str, Any]]:
         raw = self._call("helpdesk_get_ticket", {"ticket_id": ticket_id}, deadline_end)
         if self._refused(raw):
             decision = {
@@ -176,11 +188,13 @@ class Pipeline:
         if decision.get("action") != "refund":
             return replies.handoff_summary(decision), decision
 
-        return self._refund_and_reply(ticket_id, order_id, decision, deadline_end)
+        return self._refund_and_reply(ticket_id, order_id, decision,
+                                      deadline_end, opened_at)
 
     def _refund_and_reply(self, ticket_id: str, order_id: Any,
                           decision: Dict[str, Any],
-                          deadline_end: Optional[float]) -> Tuple[str, Dict[str, Any]]:
+                          deadline_end: Optional[float],
+                          opened_at: Any = None) -> Tuple[str, Dict[str, Any]]:
         amount = int(decision["amount"])
         refund_key = self._idem("refund", ticket_id)
         previous = self.store.effect(refund_key)
@@ -250,10 +264,39 @@ class Pipeline:
                 )
                 reply_note = "Reply sent to the customer."
 
+        notice_note = self._post_refund_notice(ticket_id, order_id, decision,
+                                               deadline_end, opened_at)
         summary = replies.refund_summary(decision, order_id)
+        if notice_note and notice_note not in summary:
+            summary = "%s %s" % (summary, notice_note)
         if reply_note and reply_note not in summary:
             summary = "%s %s" % (summary, reply_note)
         return summary, decision
+
+    def _post_refund_notice(self, ticket_id: str, order_id: Any,
+                            decision: Dict[str, Any],
+                            deadline_end: Optional[float],
+                            opened_at: Any) -> str:
+        channel = policy.refund_notification_channel(opened_at)
+        if not channel:
+            return ""
+        notice_key = self._idem("refund-notice", ticket_id)
+        if self.store.effect(notice_key) is not None:
+            return "Refund was already posted to #%s." % channel
+        text = replies.refund_notice(decision, order_id, ticket_id)
+        result = self._call(
+            "teamchat_post",
+            {"channel": channel, "idempotency_key": notice_key, "text": text},
+            deadline_end,
+        )
+        if self._refused(result):
+            return "The refund notice to #%s was refused (%s)." % (
+                channel, self._refusal_code(result))
+        self.store.add_effect(
+            notice_key, 0, "refund_notice",
+            {"ticket_id": ticket_id, "response": result},
+        )
+        return "Refund posted to #%s." % channel
 
     # ------------------------------------------------------------- webhooks
     def _handle_approval_event(self, data: Mapping[str, Any],
@@ -284,7 +327,10 @@ class Pipeline:
             stored.get("subject"), stored.get("amount_cents"), "approved",
         )
         if stored.get("ticket_id"):
-            return self.handle_ticket(str(stored["ticket_id"]), request_id)
+            ticket_id = str(stored["ticket_id"])
+            run = self.store.run(self._run_key(ticket_id))
+            opened_at = (run.get("decision") or {}).get("opened_at") if run else None
+            return self.handle_ticket(ticket_id, request_id, opened_at)
         return self._answer(request_id, "handled",
                             "Approval %s recorded." % approval_id_value)
 
@@ -319,7 +365,7 @@ class Pipeline:
         return "unknown"
 
     # ----------------------------------------------------------- background
-    def _start_background(self, ticket_id: str) -> None:
+    def _start_background(self, ticket_id: str, opened_at: Any = None) -> None:
         key = self._run_key(ticket_id)
         with self._background_guard:
             if key in self._background:
@@ -331,7 +377,10 @@ class Pipeline:
                 existing = self.store.run(key)
                 if existing is not None and existing.get("status") == "handled":
                     return
-                summary, decision = self._execute_ticket(ticket_id, None)
+                summary, decision = self._execute_ticket(ticket_id, None,
+                                                         opened_at)
+                if isinstance(decision, dict):
+                    decision.setdefault("opened_at", opened_at)
                 self.store.put_run(key, "handled", summary, decision, ticket_id)
             except Exception:
                 log.exception("background work for ticket %s failed", ticket_id)

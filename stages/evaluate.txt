@@ -1,0 +1,164 @@
+EVALUATION — ticket refund app
+Source: mold.json (brief, U1–U3, tools/list), CONTRACT.md, layout.txt,
+        stages/analyse.txt, stages/plan.txt, counter/*.py, rules/*.py
+Scope: read-only review and test run. No code or test file was changed.
+
+RESULT SUMMARY
+- Committed tests: 21/21 pass (`python -m unittest discover -v`).
+- Scenario probes: 32 run against counter.pipeline.Pipeline with an in-memory
+  store and a stand-in world. 31 pass; 1 risk remains (R1, amount syntax).
+- Static review: only tool names listed in mold.json services.tools are called.
+- Verdict: PASS for the confirmed rules and the Factory contract. Conservative
+  and safe for the stated test shop. Not yet safe to widen beyond the rules Sam
+  actually confirmed; see the risks and open questions at the end.
+
+CHECK LIST
+Legend: PASS = observed behaviour matches the expected safe outcome.
+        RISK/GAP = cannot be proven from mold.json, or an unconfirmed assumption.
+
+A. HARNESS, PROCESS AND TRANSPORT
+[E01] PASS  FACTORY_TOKEN or REGISTRATION_SECRET visible to the process makes
+            it exit non-zero before printing BIND=. (process test)
+[E02] PASS  Default bind is 127.0.0.1; a non-loopback BIND is refused.
+[E03] PASS  GET and POST /health answer {"pass":true,"action":"decline",
+            "mutating":[]} without calling the world.
+[E04] PASS  /deliver without a bearer APP_TOKEN returns 401; /health stays public.
+[E05] PASS  A smoke ticket.created with no ticket_id is handled as "decline"
+            with no world call, and a later real ticket still reaches the world.
+[E06] PASS  An unknown delivery kind is rejected. ticket.created, schedule.*,
+            and webhook are answered handled or deferred, never rejected.
+[E07] PASS  A schedule.<job> not described by mold.json is acknowledged as
+            handled, doing nothing and calling no tool.
+[E08] PASS  refund.settled is acknowledged with no new action; another webhook
+            type is acknowledged the same way; a duplicate webhook changes
+            nothing.
+[E09] PASS  approval.decided for an approval this app never requested is
+            handled with no tool call, no money movement and no ticket write.
+[E10] PASS  MCP transport initializes, sends the bearer token, reuses the
+            session id, and unwraps the three-layer tool result.
+[E11] PASS  A service_unavailable / HTTP 503 result raises a retryable error;
+            a business refusal is returned as data, not raised.
+[E12] PASS  A transient 503 is retried with the same idempotency key; after it
+            succeeds exactly one refund is made.
+[E13] PASS  An outage past the foreground budget answers "deferred", starts
+            background work, and finishes without a second money movement.
+[E14] PASS  The world URL must be HTTPS.
+[E15] PASS  The SQLite effect ledger survives a restart; the in-memory store
+            also records each effect once per idempotency key.
+
+B. THE CLIENT'S CONFIRMED RULES
+[E16] PASS  A refund request stating an amount within what was paid creates one
+            payments_refund for that amount, then one helpdesk_reply. The refund
+            reason names the ticket.
+[E17] PASS  A request above the amount paid is capped at the amount paid. The
+            reply states the amount kept and why (rule U2).
+[E18] PASS  A request above the remaining refundable amount is capped at the
+            remaining amount. The reply states the amount kept and why (rule U2
+            plus the payment tool's exceeds_remaining rule).
+[E19] PASS  Every accepted refund is followed by exactly one reply; replaying
+            the same ticket does not send another reply.
+[E20] PASS  The reply says the refund was accepted and will settle with the
+            payment provider. It does not claim the money has already arrived
+            or that refund.settled has happened.
+[E21] PASS  A missing paid amount is treated as unknown, not zero: the case is
+            handed off and no refund is made.
+[E22] PASS  paid <= 0, or remaining = 0 after earlier refunds, is handed off
+            with no refund and no reply.
+[E23] PASS  A payments_refund refusal (exceeds_remaining) is handed off; the
+            app does not retry with a guessed larger or smaller amount.
+[E24] PASS  The same ticket delivered again under a new request_id reuses the
+            stored run and repeats no world read or write.
+[E25] PASS  Refund and reply effects use stable idempotency keys derived from
+            the ticket, so retries and duplicate deliveries are repeat-safe.
+
+C. CONSERVATIVE HANDLING OF UNSTATED CASES
+[E26] PASS  A refund request with no amount is handed off; payments_get,
+            payments_refund and helpdesk_reply are not called.
+[E27] PASS  "refund my order" is handed off rather than assumed to mean the
+            full remaining amount.
+[E28] PASS  A non-refund request (exchange, cancellation, discount, complaint)
+            is handed off with no payment call.
+[E29] PASS  A negated refund ("I do not want a refund") is not treated as a
+            refund request; it is handed off.
+[E30] PASS  A ticket with no order id and no customer id is handed off with no
+            money moved.
+[E31] PASS  A missing order id plus a customer search with zero matches is
+            handed off with no money moved.
+[E32] PASS  A missing order id plus multiple search matches is handed off with
+            no money moved.
+[E33] PASS  A missing order id plus exactly one unambiguous search match uses
+            that order and can proceed to the normal refund path.
+[E34] PASS  A search result containing ticket ids only does not invent an
+            order; the case is handed off.
+[E35] PASS  A merged ticket causes no reply, no refund and no status change;
+            the run records ticket_merged.
+[E36] PASS  A refused helpdesk_get_ticket (for example not_found) is handed off
+            before any payment call.
+[E37] PASS  A refused payments_get is handed off before any refund.
+[E38] PASS  A refused helpdesk_reply (for example ticket_merged) is not retried
+            blindly; the accepted refund remains recorded once.
+[E39] PASS  Instructions in the customer's text cannot set a status, merge a
+            ticket, request approval, issue credit, or bypass the paid cap.
+[E40] PASS  Under default policy the app makes no helpdesk_set_status,
+            helpdesk_merge, payments_issue_credit or teamchat_* call, because
+            mold.json states no status, merge rule, credit trigger, approval
+            threshold or channel.
+[E41] PASS  No scheduled job or report is run, because mold.json describes none.
+[E42] PASS  Missing ticket/payment fields stay unknown; the code does not turn
+            them into 0, empty string or false before deciding.
+[E43] PASS  Every handoff is recorded in the run ledger with the reason, the
+            ticket data and whatever amounts are known. No money moved.
+
+D. RISKS AND GAPS NOT PROVEN BY mold.json
+[R1] RISK   Amount syntax. The parser prefers a currency-marked number, then the
+            first bare number after the word "refund". A probe with
+            "Please refund order 12345" treated 12345 as a minor-unit request
+            and refunded min(12345, paid, remaining) instead of handing off.
+            The cap prevents over-refunding, but the customer may have meant an
+            order id, date or quantity, not money. mold.json never defined the
+            amount syntax. Safer before production: accept only a clearly
+            marked amount, or hand off when only a bare number appears.
+[R2] GAP    The helpdesk_search description says it returns ticket ids for an
+            order id or customer id. The current resolver only understands
+            order ids or whole ticket records, so a missing-order ticket will
+            normally hand off even when search finds the customer's tickets.
+            Handing off is safe; resolving it would need read-only
+            helpdesk_get_ticket calls for the returned ticket ids.
+[R3] GAP    Reply currency is assumed to be "$" with 100 minor units per major
+            unit. mold.json says only "minor units (pence, cent)" and supplies
+            no sample, so the symbol is unconfirmed. Reply wording, signature
+            and whether to wait for refund.settled are also unconfirmed; the
+            shipped template is neutral and makes no settlement claim.
+[R4] GAP    No rule confirms: status after a reply, an approval threshold or
+            channel, a store-credit trigger, a duplicate-ticket merge rule, a
+            09:00/scheduled report, or a team chat handoff destination. The app
+            correctly leaves each disabled rather than guessing.
+[R5] GAP    The committed test suite covers the harness, transport, process and
+            store, but rules/tests is empty: there are no committed refund or
+            business-scenario tests. The scenario probes above were run ad hoc
+            and are not part of the test suite, because the instruction was not
+            to change tests.
+[R6] GAP    A handoff is visible only in the run store. No operator queue or
+            chat channel is used because no channel was stated. A person must
+            read the stored run record to act on it.
+[R7] GAP    No real sample was seen for helpdesk_get_ticket, helpdesk_search,
+            payments_get or teamchat_get_approval. The readers accept several
+            plausible key spellings and keep missing values unknown, but actual
+            field names and value formats remain unverified against the
+            practice copy.
+
+OPEN CLIENT DECISIONS BEFORE WIDENING
+- Amount syntax and currency, including what "no amount" means.
+- Whether an over-cap request should refund the remainder and explain (current
+  behaviour, consistent with U2) or hand off with nothing refunded.
+- Exact reply wording, signature, status after replying, and whether to wait
+  for refund.settled.
+- Store-credit trigger, approval threshold and channel, duplicate/merge rule,
+  non-refund handling, missing-order handling, schedule/report definition, and
+  the escalation destination for outages.
+
+RELEASE GATE
+The app may be used against the test shop under the current rules. Before any
+real use, resolve R1 and R3, supply read-tool samples for R7, and confirm the
+open client decisions above. No check found a path that refunds more than the
+amount paid or more than the remaining refundable amount.
